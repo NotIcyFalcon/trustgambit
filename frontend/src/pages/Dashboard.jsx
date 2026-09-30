@@ -3,6 +3,8 @@ import {
   apiCurrentRound,
   apiSubmitAction,
   apiGetAllRatings,
+  apiRoundResults,
+  getParticipantId,
 } from "../api.js";
 import {
   EmptyState,
@@ -81,10 +83,29 @@ export default function Dashboard() {
   const [submittedRoundId, setSubmittedRoundId] = useState(null);
   const [submissionError, setSubmissionError] = useState("");
   const [submissionMessage, setSubmissionMessage] = useState("");
+  const [roundResult, setRoundResult] = useState(null);
+  const [roundResultError, setRoundResultError] = useState("");
 
   const currentRoundIdRef = useRef(null);
   const mountedRef = useRef(false);
   const submissionInFlightRef = useRef(false);
+  const resultTimeoutRef = useRef(null);
+  const lastResultRoundIdRef = useRef(null);
+  const expiryPollRequestedRef = useRef(false);
+
+  const showRoundResult = (result) => {
+    setRoundResult(result);
+    setRoundResultError("");
+    window.clearTimeout(resultTimeoutRef.current);
+    const displaySeconds = Math.max(
+      1,
+      Number(result.round?.result_display_seconds ?? 12)
+    );
+    resultTimeoutRef.current = window.setTimeout(
+      () => setRoundResult(null),
+      displaySeconds * 1000
+    );
+  };
 
   useEffect(() => {
     mountedRef.current = true;
@@ -105,6 +126,36 @@ export default function Dashboard() {
         const nextRound = response.current_round ?? null;
         const nextRoundId = nextRound?.id ?? null;
         const previousRoundId = currentRoundIdRef.current;
+
+        const completedRoundId = response.last_completed_round_id ?? (
+          previousRoundId !== null && nextRoundId !== previousRoundId
+            ? previousRoundId
+            : null
+        );
+        if (
+          completedRoundId &&
+          completedRoundId !== nextRoundId &&
+          lastResultRoundIdRef.current !== completedRoundId
+        ) {
+          lastResultRoundIdRef.current = completedRoundId;
+          if (response.last_completed_round_results) {
+            showRoundResult(response.last_completed_round_results);
+          } else {
+            apiRoundResults(completedRoundId)
+              .then((result) => {
+                if (!cancelled) showRoundResult(result);
+              })
+              .catch(() => {
+                if (!cancelled) {
+                  lastResultRoundIdRef.current = null;
+                  setRoundResult(null);
+                  setRoundResultError(
+                    "The round ended, but its results could not be loaded yet."
+                  );
+                }
+              });
+          }
+        }
 
         if (nextRoundId !== previousRoundId) {
           currentRoundIdRef.current = nextRoundId;
@@ -159,6 +210,7 @@ export default function Dashboard() {
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      window.clearTimeout(resultTimeoutRef.current);
     };
   }, [reload]);
 
@@ -198,12 +250,38 @@ export default function Dashboard() {
   }, [round?.id]);
 
   const secondsRemaining =
-    deadline === null
-      ? null
-      : Math.max(0, Math.ceil((deadline - clock) / 1000));
+    round?.is_paused
+      ? Number(round.seconds_remaining)
+      : deadline === null
+        ? null
+        : Math.max(0, Math.ceil((deadline - clock) / 1000));
 
   const roundClosed =
-    Boolean(round?.is_completed) || secondsRemaining === 0;
+    Boolean(round?.is_completed) || round?.is_paused || secondsRemaining === 0;
+
+  const roundPaused = round?.is_paused === true;
+
+  useEffect(() => {
+    if (deadline === null || roundPaused) return;
+
+    const delay = Math.max(0, deadline - Date.now()) + 50;
+    const timer = window.setTimeout(() => {
+      setReload((value) => value + 1);
+    }, delay);
+
+    return () => window.clearTimeout(timer);
+  }, [deadline, roundPaused]);
+
+  useEffect(() => {
+    if (secondsRemaining !== 0 || roundPaused) {
+      expiryPollRequestedRef.current = false;
+      return;
+    }
+    if (expiryPollRequestedRef.current) return;
+
+    expiryPollRequestedRef.current = true;
+    setReload((value) => value + 1);
+  }, [secondsRemaining, roundPaused]);
 
   const alreadySubmitted =
     round != null && submittedRoundId === round.id;
@@ -233,6 +311,10 @@ export default function Dashboard() {
         String(rating.participant?.id ?? rating.participant) ===
         String(participantId)
     )?.rating;
+
+  const myResult = roundResult?.participants?.find(
+    (result) => result.participant?.id === getParticipantId()
+  );
 
   const onSubmitAction = async (event) => {
     event.preventDefault();
@@ -308,31 +390,104 @@ export default function Dashboard() {
         actions={
           <span className="pill">
             <span className="status-dot" aria-hidden="true" />
-            {syncError ? "Sync interrupted" : "Updates every 5s"}
+            {syncError ? "Sync interrupted" : "Live timer · results on finish"}
           </span>
         }
       />
 
+      {roundResult && (
+        <Panel
+          title={`Round ${roundResult.round.round_number} result`}
+          aside={<span className="pill pill-live">Results</span>}
+          className="result-panel"
+        >
+          <div className="panel-body">
+            <div className="result-grid">
+              <section className="result-column">
+                <p className="eyebrow">Answer</p>
+                <div className="result-answer mono">
+                  {roundResult.correct_answer ?? "No valid answer"}
+                </div>
+                {roundResult.answer_explanation && (
+                  <p className="form-note">{roundResult.answer_explanation}</p>
+                )}
+                {!roundResult.answer_explanation && (
+                  <p className="form-note">
+                    No explanation was provided for this round.
+                  </p>
+                )}
+                {roundResult.round.question_type === "CONSENSUS" &&
+                  Object.keys(roundResult.consensus_votes ?? {}).length > 0 && (
+                    <p className="form-note">
+                      Votes: {Object.entries(roundResult.consensus_votes)
+                        .map(([answer, count]) => `${answer}: ${count}`)
+                        .join(" · ")}
+                    </p>
+                  )}
+              </section>
+              <section className="result-column">
+                <p className="eyebrow">Your points breakdown</p>
+                <div className="result-metrics">
+                  <div className="metric">
+                    <div className="metric-label">Points</div>
+                    <div className="metric-value mono">
+                      {myResult?.points_awarded ?? 0}
+                    </div>
+                  </div>
+                  <div className="metric">
+                    <div className="metric-label">Result</div>
+                    <div className="metric-value">
+                      {myResult?.is_solve_correct === true
+                        ? "Correct"
+                        : myResult?.is_solve_correct === false
+                          ? "Incorrect"
+                          : myResult?.action_type === "DELEGATE"
+                            ? "Delegated"
+                            : "No action"}
+                    </div>
+                  </div>
+                  <div className="metric">
+                    <div className="metric-label">Delegated to you</div>
+                    <div className="metric-value mono">
+                      {myResult?.delegated_to_me ?? 0}
+                    </div>
+                  </div>
+                  <div className="metric">
+                    <div className="metric-label">Trust bonus</div>
+                    <div className="metric-value mono">
+                      {myResult?.reputation_bonus ?? 0}
+                    </div>
+                  </div>
+                </div>
+              </section>
+            </div>
+          </div>
+        </Panel>
+      )}
+      {roundResultError && <Notice tone="error">{roundResultError}</Notice>}
+
       {loading ? (
         <Loading label="Loading the current round" />
       ) : !round ? (
-        <Panel>
-          <EmptyState
-            title={syncError ? "Game status unavailable" : "Waiting for play"}
-            description={
-              syncError ||
-              "There is no active round available to you yet. This page checks automatically."
-            }
-          >
-            <button
-              className="btn"
-              type="button"
-              onClick={() => setReload((value) => value + 1)}
+        roundResult ? null : (
+          <Panel>
+            <EmptyState
+              title={syncError ? "Game status unavailable" : "Waiting for play"}
+              description={
+                syncError ||
+                "There is no active round available to you yet. This page checks automatically."
+              }
             >
-              Check again
-            </button>
-          </EmptyState>
-        </Panel>
+              <button
+                className="btn"
+                type="button"
+                onClick={() => setReload((value) => value + 1)}
+              >
+                Check again
+              </button>
+            </EmptyState>
+          </Panel>
+        )
       ) : (
         <div className="stack">
           {syncError && (
@@ -382,7 +537,7 @@ export default function Dashboard() {
               title="The question"
               aside={
                 <span className={`pill ${!roundClosed ? "pill-live" : ""}`}>
-                  {roundClosed ? "Round closing" : "In progress"}
+                  {roundPaused ? "Paused" : roundClosed ? "Round closing" : "In progress"}
                 </span>
               }
             >
@@ -521,6 +676,10 @@ export default function Dashboard() {
 
                   <Notice tone="error">{submissionError}</Notice>
                   <Notice tone="success">{submissionMessage}</Notice>
+
+                  {roundPaused && (
+                    <Notice>The game is paused. Your decision is not being accepted.</Notice>
+                  )}
 
                   <button
                     type="submit"

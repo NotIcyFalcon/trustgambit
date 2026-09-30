@@ -20,6 +20,11 @@ class Game(models.Model):
     lambda_param = models.FloatField(default=0.5) 
     beta_param = models.FloatField(default=0.2)
     player_limit = models.PositiveIntegerField(default=settings.LOBBY_PLAYER_LIMIT)
+    result_display_seconds = models.PositiveIntegerField(
+        default=12,
+        validators=[MinValueValidator(1), MaxValueValidator(60)],
+        help_text="How long round results remain visible, in seconds.",
+    )
 
     def __str__(self):
         return self.name
@@ -92,6 +97,7 @@ class Round(models.Model):
     domain = models.ForeignKey(Domain, on_delete=models.CASCADE)
     question_text = models.TextField()
     correct_answer = models.CharField(max_length=255, default='correct answer here')
+    answer_explanation = models.TextField(blank=True, default='')
     question_type = models.CharField(
         max_length=20,
         choices=QuestionType.choices,
@@ -102,6 +108,7 @@ class Round(models.Model):
         choices=ConsensusMode.choices,
         default=ConsensusMode.MAJORITY,
     )
+    consensus_vote_counts = models.JSONField(default=dict, blank=True)
     resolved_answer = models.CharField(max_length=255, null=True, blank=True, editable=False)
     is_completed = models.BooleanField(default=False)
     round_number = models.PositiveIntegerField()
@@ -116,6 +123,10 @@ class Round(models.Model):
         editable=False,
         help_text="Set automatically when this round becomes current. Leave blank.",
     )
+    is_paused = models.BooleanField(default=False)
+    paused_at = models.DateTimeField(null=True, blank=True, editable=False)
+    paused_remaining_seconds = models.FloatField(null=True, blank=True, editable=False)
+    results_until = models.DateTimeField(null=True, blank=True, editable=False)
 
     class Meta:
         unique_together = ('game', 'round_number')
@@ -144,6 +155,7 @@ class Action(models.Model):
     )
     
     is_solve_correct = models.BooleanField(null=True, blank=True)
+    base_points_awarded = models.FloatField(default=0)
     points_awarded = models.FloatField(default=0)
 
     class Meta:

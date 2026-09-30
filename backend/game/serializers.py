@@ -1,7 +1,7 @@
 from rest_framework import serializers
 from django.contrib.auth.models import User
 from .email_verification import is_disposable_email
-from .models import GameScore, Participant, Domain, SelfRating, Hostel, Action, Round
+from .models import GameScore, Participant, Domain, SelfRating, Hostel, Action, Round, Game
 
 class UserSerializer(serializers.ModelSerializer):
     password = serializers.CharField(write_only=True)
@@ -46,8 +46,16 @@ class ParticipantProfileSerializer(serializers.ModelSerializer):
 
     def get_total_score(self, obj):
         from django.db.models import Sum
-        res = obj.game_scores.aggregate(Sum('score'))
-        return res['score__sum'] or 0
+        active_game = (
+            Game.objects.filter(state=Game.State.RUNNING).first()
+            or Game.objects.filter(state=Game.State.COMPLETED).order_by('-id').first()
+            or Game.objects.filter(state=Game.State.REGISTRATION).first()
+        )
+        if not active_game:
+            return 0
+        return obj.game_scores.filter(game=active_game).aggregate(
+            total=Sum('score')
+        )['total'] or 0
 
 class SelfRatingSerializer(serializers.ModelSerializer):
     participant = serializers.PrimaryKeyRelatedField(queryset=Participant.objects.all())
@@ -88,6 +96,10 @@ class PublicSelfRatingSerializer(serializers.ModelSerializer):
 class RoundSerializer(serializers.ModelSerializer):
     domain = serializers.StringRelatedField() # Show the domain name instead of its ID
     seconds_remaining = serializers.SerializerMethodField()
+    status = serializers.SerializerMethodField()
+    result_display_seconds = serializers.IntegerField(
+        source='game.result_display_seconds', read_only=True
+    )
     game_name = serializers.CharField(source='game.name', read_only=True)
 
     class Meta:
@@ -96,14 +108,27 @@ class RoundSerializer(serializers.ModelSerializer):
             'id', 'round_number', 'domain', 'question_text',
             'duration_seconds', 'starts_at', 'seconds_remaining',
             'game_name', 'question_type', 'consensus_mode', 'resolved_answer',
+            'consensus_vote_counts', 'answer_explanation', 'is_completed',
+            'is_paused', 'status', 'results_until', 'result_display_seconds',
         ]
 
     def get_seconds_remaining(self, obj):
         if not obj.starts_at:
             return None
+        if obj.is_paused:
+            return max(0, int(obj.paused_remaining_seconds or 0))
         from django.utils import timezone
         elapsed = (timezone.now() - obj.starts_at).total_seconds()
         return max(0, int(obj.duration_seconds - elapsed))
+
+    def get_status(self, obj):
+        if obj.is_completed:
+            return 'COMPLETED'
+        if obj.is_paused:
+            return 'PAUSED'
+        if obj.starts_at:
+            return 'RUNNING'
+        return 'SCHEDULED'
 
 class ActionSerializer(serializers.ModelSerializer):
     participant = serializers.HiddenField(default=serializers.CurrentUserDefault())
@@ -130,13 +155,13 @@ class ActionSerializer(serializers.ModelSerializer):
         if action_type == Action.ActionType.SOLVE:
             if not submitted_answer:
                 raise serializers.ValidationError("A submitted_answer is required for the 'Solve' action.")
-                if (
-                    self.round.question_type == Round.QuestionType.CONSENSUS
-                    and submitted_answer.strip() not in {'1', '2', '3', '4'}
-                ):
-                    raise serializers.ValidationError(
-                        "Consensus answers must be one of 1, 2, 3, or 4."
-                    )
+            if (
+                self.round.question_type == Round.QuestionType.CONSENSUS
+                and (submitted_answer or '').strip() not in {'1', '2', '3', '4'}
+            ):
+                raise serializers.ValidationError(
+                    "Consensus answers must be one of 1, 2, 3, or 4."
+                )
             if delegated_to:
                 raise serializers.ValidationError("Cannot specify a delegation target when solving.")
         elif action_type == Action.ActionType.DELEGATE:
@@ -159,3 +184,13 @@ class GameScoreSerializer(serializers.ModelSerializer):
     class Meta:
         model = GameScore
         fields = ['participant', 'score']
+
+
+class RoundResultParticipantSerializer(serializers.Serializer):
+    participant = SimpleParticipantSerializer()
+    action_type = serializers.CharField(allow_null=True)
+    is_solve_correct = serializers.BooleanField(allow_null=True)
+    points_awarded = serializers.FloatField()
+    base_points_awarded = serializers.FloatField()
+    reputation_bonus = serializers.FloatField()
+    delegated_to_me = serializers.IntegerField()
